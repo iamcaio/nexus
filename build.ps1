@@ -1,11 +1,11 @@
 # ===========================================================================
 #  NEXUS - Build de release em UM comando
 # ===========================================================================
-#  Uso:   .\build.ps1 -Version 6.0.0
-#  Uso:   .\build.ps1 -Version 6.0.1 -Notes "- Corrigido X"
-#  Uso:   .\build.ps1 -Version 6.0.1 -SkipInstaller      (so o .exe)
-#  Uso:   .\build.ps1 -Version 6.0.1 -OnlyVersion        (so sincroniza versao)
-#  Uso:   .\build.ps1 -Version 6.0.1 -OnlyInstaller      (reaproveita dist\NEXUS)
+#  Uso:   .\build.ps1 -Version X.Y.Z -Notes "- Corrigido X`n- Adicionado Y"
+#  Uso:   .\build.ps1 -Version X.Y.Z -Notes "- Corrigido X"
+#  Uso:   .\build.ps1 -Version X.Y.Z -SkipInstaller      (so o .exe)
+#  Uso:   .\build.ps1 -Version X.Y.Z -OnlyVersion        (so sincroniza versao)
+#  Uso:   .\build.ps1 -Version X.Y.Z -OnlyInstaller      (reaproveita dist\NEXUS)
 #
 #  Ordem: sincroniza versao -> pyinstaller -> Inno Setup -> SHA-256 -> manifesto
 # ===========================================================================
@@ -421,7 +421,7 @@ Detalhe $hash
 # ===========================================================================
 #  5. MANIFESTO
 # ===========================================================================
-Etapa 5 "Manifesto para o Firebase"
+Etapa 5 "Manifesto (referencia)"
 
 $notas = if ($Notes) { $Notes } else { "Versao $Version" }
 $manifesto = [ordered]@{
@@ -439,19 +439,9 @@ $manifesto = [ordered]@{
     $manifesto, $Utf8SemBom)
 
 Write-Host ""
-Write-Host "=======================================================" -ForegroundColor Yellow
-Write-Host " COLE ISTO NO FIREBASE em /apps/nexus/_release/stable" -ForegroundColor Yellow
-Write-Host "=======================================================" -ForegroundColor Yellow
-Write-Host $manifesto
-Write-Host "=======================================================" -ForegroundColor Yellow
-Write-Host ""
 Write-Host "Instalador:  $setup" -ForegroundColor Green
+Write-Host "SHA-256:     $hash" -ForegroundColor Green
 Write-Host "Tamanho:     $([math]::Round($size/1MB,1)) MB" -ForegroundColor Green
 Write-Host ""
-Write-Host "PROXIMOS PASSOS (nesta ordem, sempre):" -ForegroundColor White
-Write-Host "  1. Suba $setup para o GitHub Releases na tag v$Version"
-Write-Host "  2. Confirme que a URL do manifesto abre o arquivo"
-Write-Host "  3. SO DEPOIS cole o JSON no Firebase"
-Write-Host ""
-Write-Host "Se inverter a ordem 3 -> 1, todo usuario que abrir o NEXUS" -ForegroundColor DarkYellow
-Write-Host "vera uma atualizacao que ainda nao existe para download." -ForegroundColor DarkYellow
+Write-Host "Para publicar: .\release.ps1 -Version $Version -SkipBuild" -ForegroundColor White
+Write-Host "O app le a atualizacao direto do GitHub Releases; nao ha JSON para colar no Firebase." -ForegroundColor DarkGray

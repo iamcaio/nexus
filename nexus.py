@@ -1,6 +1,7 @@
 import sys
 import os
 import json
+import re
 import time
 import ssl
 import traceback
@@ -28,7 +29,7 @@ except Exception as e:
     show_native_error_dialog("Erro ao Iniciar - NEXUS", err_msg)
     sys.exit(1)
 
-APP_VERSION = "v0.1.6"
+APP_VERSION = "v0.1.9"
 
 # ---------------------------------------------------------------------------
 # NOTIFICAÇÕES DESKTOP E ÍCONE NA BARRA DE TAREFAS (WINDOWS)
@@ -519,9 +520,12 @@ UPDATE_MANIFEST_URL = (
 # Intervalo minimo entre checagens automaticas (segundos). 6 horas.
 UPDATE_CHECK_INTERVALO = 6 * 60 * 60
 
-# Segunda fonte de atualizacao: o ultimo Release publicado no GitHub. Vale a
-# MAIOR versao entre o Firebase (/stable) e o GitHub; em empate, o Firebase
-# (traz sha256 independente do host do binario e o aviso "mandatory").
+# FONTE PRINCIPAL desde a 0.1.7: o ultimo Release publicado no GitHub. Publicar
+# uma versao e so rodar o release.ps1 - nada para colar no Firebase.
+# O Firebase (/stable) virou reserva: so e lido se o GitHub nao responder, e fica
+# parado na 6.3.23 (versao ponte) para quem ainda usa versoes antigas, que so
+# sabem ler o Firebase ou comparam numeros sem a regra da serie 0.x.
+# Atualizacao obrigatoria: escreva [obrigatoria] nas notas do Release.
 GITHUB_REPO = "iamcaio/nexus"
 GITHUB_RELEASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -622,21 +626,21 @@ class AutoUpdater:
                     "message": "Nao foi possivel montar um contexto TLS seguro "
                                "nesta maquina. Atualizacao desativada por seguranca."}
 
-        st, corpo = _http_json(UPDATE_MANIFEST_URL, timeout=12, ctx=_ssl_ctx_strict)
         self.ultima_checagem = agora
-
-        fb = corpo if (st == 200 and isinstance(corpo, dict) and corpo.get("version")) else None
+        # GitHub primeiro; o Firebase so entra se o GitHub nao responder.
         gh = self._consultar_github()
+        fb, st = None, 200
+        if not gh:
+            st, corpo = _http_json(UPDATE_MANIFEST_URL, timeout=12, ctx=_ssl_ctx_strict)
+            fb = corpo if (st == 200 and isinstance(corpo, dict) and corpo.get("version")) else None
 
-        if st != 200 and not gh:
+        if not gh and st != 200:
             self.ultimo_erro = f"HTTP {st} ao ler o manifesto."
             return {"status": "error", "current": APP_VERSION,
                     "message": "Nao foi possivel consultar atualizacoes agora. "
                                "Verifique a conexao."}
 
-        escolhido = fb
-        if gh and (not fb or _versao_maior(gh["version"], fb["version"])):
-            escolhido = gh
+        escolhido = gh or fb
         if not escolhido:
             # Nó ausente e sem Release: nao e erro do usuario, so nao ha versao nova.
             self.manifesto = None
@@ -669,10 +673,12 @@ class AutoUpdater:
                     continue
                 if not digest.lower().startswith("sha256:") or len(digest) != 71:
                     continue
+                notas = str(rel.get("body") or "")
+                obrig = bool(re.search(r"\[obrigat[oó]ria\]", notas, re.I))
+                notas = re.sub(r"\s*\[obrigat[oó]ria\]\s*", "\n", notas, flags=re.I).strip()
                 return {"version": versao, "kind": "installer", "url": url,
                         "sha256": digest[7:].lower(), "size": int(a.get("size") or 0),
-                        "notes": str(rel.get("body") or "").strip()[:2000],
-                        "mandatory": False, "source": "github"}
+                        "notes": notas[:2000], "mandatory": obrig, "source": "github"}
         except Exception:
             pass
         return None
@@ -1342,7 +1348,7 @@ class NexusDesktopAPI:
         # (users/<uid>), para que dois usuarios no mesmo computador nunca
         # enxerguem os arquivos um do outro.
         self._migracao_disco = None
-        self._base_dir = r"C:\NEXUS\db"
+        self._base_dir = os.path.join(NEXUS_DATA_ROOT, "db")
         try:
             os.makedirs(self._base_dir, exist_ok=True)
             teste = os.path.join(self._base_dir, ".w")
@@ -1350,6 +1356,8 @@ class NexusDesktopAPI:
                 f.write("1")
             os.remove(teste)
         except Exception as e:
+            if NEXUS_CUSTOM_DATA_ROOT:
+                raise
             print(f"[NEXUS DB Init Warning] {e}")
             appdata = os.getenv("LOCALAPPDATA", os.path.expanduser("~"))
             self._base_dir = os.path.join(appdata, "NEXUS", "db")
@@ -1358,7 +1366,8 @@ class NexusDesktopAPI:
         # Migracao de disco: quem ja usava o doNext tem os dados em C:\doNext\db.
         # Copiamos (nao movemos) uma unica vez. A pasta antiga permanece intacta
         # como rede de seguranca; se algo der errado o usuario nao perde nada.
-        self._migrar_pasta_legada()
+        if not NEXUS_CUSTOM_DATA_ROOT:
+            self._migrar_pasta_legada()
 
         self.AVATAR_MARKER = "@file"
         # So libera gravacao depois de uma leitura integra nesta sessao.
@@ -2213,7 +2222,9 @@ class NexusDesktopAPI:
 # A nuvem (login, dados, atualizacao) continua igual: abrir a interface sem
 # internet nao significa sincronizar sem internet.
 # ---------------------------------------------------------------------------
-UI_LOCAL_PATH = r"C:\NEXUS\ui"
+NEXUS_CUSTOM_DATA_ROOT = os.environ.get("NEXUS_DATA_ROOT")
+NEXUS_DATA_ROOT = os.path.abspath(NEXUS_CUSTOM_DATA_ROOT or r"C:\NEXUS")
+UI_LOCAL_PATH = os.path.join(NEXUS_DATA_ROOT, "ui")
 
 
 def _recursos_dir():
@@ -2236,7 +2247,9 @@ def _escrever_ui_local(nome_arquivo, html_str):
     jeito que o navegador espera. Reescrito a cada boot, para uma atualizacao
     do .exe nunca deixar um index.html velho para tras."""
     html_final = html_str.replace('__VENDOR__', _vendor_dir_uri())
-    pastas = [UI_LOCAL_PATH, os.path.join(os.environ.get('APPDATA') or tempfile.gettempdir(), 'NEXUS', 'ui')]
+    pastas = [UI_LOCAL_PATH]
+    if not NEXUS_CUSTOM_DATA_ROOT:
+        pastas.append(os.path.join(os.environ.get('APPDATA') or tempfile.gettempdir(), 'NEXUS', 'ui'))
     ultimo_erro = None
     for pasta in pastas:
         try:
@@ -2730,6 +2743,17 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 
         /* ---- Detalhes da tarefa ---- */
         .nx-dt { background: #0a0a0a; border-left: 1px solid #1f1f1f; }
+        #taskDetailDrawer { flex: 0 1 384px; min-width: 264px; }
+        #taskDetailPopover { inset: auto; margin: 0; padding: 0; width: 360px; max-width: calc(100vw - 24px);
+            color: inherit; display: none; overflow: hidden; animation: nxFade .15s ease-out; }
+        #taskDetailPopover:popover-open { display: flex; }
+        #taskDetailPopover #taskDetailDrawer { flex: 1 1 auto; min-width: 0; min-height: 0; height: auto;
+            background: transparent; border: 0; animation: none; }
+        #taskDetailPopover .nx-dt-top { flex-shrink: 0; min-height: 42px; padding: 0 8px 0 14px; border-bottom: 1px solid #222; }
+        #taskDetailPopover .nx-dt-kicker { color: #fff; font-weight: 700; font-size: 13px; }
+        #taskDetailPopover .nx-dt-body { padding-top: 12px; }
+        .nx-dt-trigger { text-align: left; cursor: pointer; }
+        .nx-dt-trigger:focus-visible { outline: 1px solid #7aa7f0; outline-offset: -1px; }
         .nx-dt select option { background: #0f0f0f; color: #e5e5e5; }
         .nx-dt-top { display: flex; justify-content: space-between; align-items: center; padding: 14px 16px 4px; }
         .nx-dt-kicker { font-size: 11px; color: #8b8b90; display: flex; gap: 7px; align-items: center; }
@@ -2798,7 +2822,13 @@ HTML_CONTENT = r"""<!DOCTYPE html>
         .nx-dt-foot button:hover { background: rgba(244,63,94,.1); }
 
         /* ---- Split: aba Tarefas ao lado do Vault ---- */
-        #main-tasks-view.nx-split-tasks { flex: 1 1 50%; border-left: 1px solid #1f1f1f; }
+        #main-tasks-view.nx-split-tasks { flex: 1 1 50%; min-width: 320px; transition: none !important; }   /* transition-all atrasava a divisoria */
+        #main-notepad-view.nx-split-vault { min-width: 320px; }
+        .nx-split-handle { flex: 0 0 7px; margin: 0 -3px; cursor: col-resize; position: relative; z-index: 6; display: none; }
+        .nx-split-handle.on { display: block; }
+        .nx-split-handle::after { content: ''; position: absolute; top: 0; bottom: 0; left: 3px; width: 1px; background: #1f1f1f; transition: background .15s, width .15s, left .15s; }
+        .nx-split-handle:hover::after, .nx-split-handle.arrastando::after { background: #4272c4; width: 3px; left: 2px; }
+        body.nx-redim, body.nx-redim * { cursor: col-resize !important; user-select: none !important; }
         #main-notepad-view.nx-split-vault { flex: 1 1 50%; }
         #main-tasks-view.nx-split-tasks #kanban-view-container { grid-template-columns: repeat(2, minmax(0, 1fr)); }
         .nx-split-only { display: none !important; }
@@ -3282,10 +3312,10 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             <!-- Antes era flex-shrink-0 com 384px fixos: numa janela pequena ele
                  tomava o espaço todo e sobrava quase nada para a lista. Agora
                  cede largura até 264px antes de a lista ficar apertada. -->
-            <div id="taskDetailDrawer" class="nx-dt max-w-full h-full flex flex-col z-30 hidden" style="flex:0 1 384px; min-width:264px">
+            <div id="taskDetailDrawer" class="nx-dt max-w-full h-full flex flex-col z-30 hidden">
                 <div class="nx-dt-top">
-                    <span class="nx-dt-kicker"><i class="fa-regular fa-circle-dot"></i> Detalhes da tarefa</span>
-                    <button onclick="closeTaskDetailDrawer()" class="nx-dt-x" title="Fechar"><i class="fa-solid fa-xmark text-xs"></i></button>
+                    <span id="taskDetailLabel" class="nx-dt-kicker"><i class="fa-regular fa-circle-dot"></i> Detalhes da tarefa</span>
+                    <button type="button" onclick="closeTaskDetailDrawer()" class="nx-dt-x" title="Fechar" aria-label="Fechar detalhes da tarefa" autofocus><i class="fa-solid fa-xmark text-xs"></i></button>
                 </div>
 
                 <div class="flex-1 overflow-y-auto nx-dt-body" id="detailDrawerBody">
@@ -3876,6 +3906,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
         </div>
     </div>
 
+    <div id="taskDetailPopover" class="nx-sidepanel" popover="auto" role="dialog" aria-labelledby="taskDetailLabel"></div>
     <div id="toastContainer" class="fixed bottom-4 right-4 z-50 flex flex-col gap-2 pointer-events-none"></div>
 
     <script>
@@ -4332,7 +4363,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
                 if (!confirm('Excluir esta tarefa? Ela também sai da aba Tarefas.')) return;
                 state.tasks = state.tasks.filter(t => t.id !== id);
                 selectedTaskIds.delete(id);
-                if (selectedTaskId === id) selectedTaskId = null;
+                if (selectedTaskId === id) closeTaskDetailDrawer();
                 saveState(true, true); renderAll();
             } else if (act === 'edit' && id) _editarNoQuadro(b, row, id);
             else if (act === 'unlink' && id) {
@@ -5137,7 +5168,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
         }
         (function () {
             const _pd = populateDrawer;
-            populateDrawer = function (t) { _pd(t); try { nxDtDecor(t); } catch (e) { } };
+            populateDrawer = function (t) { flushPendingDrawerEdits(); _pd(t); try { nxDtDecor(t); } catch (e) { } };
             const _ud = updateTaskFromDrawer;
             updateTaskFromDrawer = function () { _ud.apply(this, arguments); try { nxDtDecor(state.tasks.find(x => x.id === selectedTaskId)); } catch (e) { } };
             const _up = updateProgressFromDrawer;
@@ -5145,7 +5176,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
         })();
 
         /* ---------------- Tarefas ao lado do Vault (split view) ---------------- */
-        // A propria aba Tarefas (lista/Kanban, captura, painel de detalhes) divide a tela com o Vault.
+        // A propria aba Tarefas (lista/Kanban e captura) divide a tela com o Vault.
         // Estado guardado no layout do editor, por usuario.
         function nxVtCfg() {
             const L = ensureLayout();
@@ -5183,12 +5214,17 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             const mt = document.getElementById('main-tasks-view'), mn = document.getElementById('main-notepad-view');
             if (!mt || !mn) return;
             const ativo = nxSplitTarefasAtivo();
+            if (ativo !== mt.classList.contains('nx-split-tasks') && selectedTaskId) closeTaskDetailDrawer();
             const btn = document.getElementById('nt-tasks-btn'); if (btn) btn.classList.toggle('nx-on', ativo);
             mt.classList.toggle('nx-split-tasks', ativo);
             mn.classList.toggle('nx-split-vault', ativo);
+            const al = nxSplitAlca();
             if (ativo) {
-                if (mn.nextElementSibling !== mt) mn.parentNode.insertBefore(mt, mn.nextSibling);   // Vault a esquerda, Tarefas a direita
+                if (mn.nextElementSibling !== al) mn.parentNode.insertBefore(al, mn.nextSibling);
+                if (al.nextElementSibling !== mt) mn.parentNode.insertBefore(mt, al.nextSibling);   // Vault | alca | Tarefas
+                al.classList.add('on');
                 mt.classList.remove('hidden');
+                nxSplitAplicarLargura();
                 const sel = document.getElementById('nx-split-filtro');
                 if (sel && document.activeElement !== sel) {
                     const op = (v, t) => `<option value="${escapeHtml(v)}">${escapeHtml(t)}</option>`;
@@ -5199,8 +5235,56 @@ HTML_CONTENT = r"""<!DOCTYPE html>
                 }
             } else {
                 if (mt.nextElementSibling !== mn) mn.parentNode.insertBefore(mt, mn);               // ordem original
+                al.classList.remove('on');
+                mt.style.flex = ''; mn.style.flex = '';
                 if (appMode !== 'tasks') mt.classList.add('hidden');
             }
+        }
+        /* Divisoria arrastavel entre a pagina e as tarefas. A largura das tarefas fica salva
+           (fracao da area, por usuario); duplo clique volta para meio a meio. */
+        function nxSplitAlca() {
+            let al = document.getElementById('nx-split-handle');
+            if (al) return al;
+            al = document.createElement('div');
+            al.id = 'nx-split-handle';
+            al.className = 'nx-split-handle';
+            al.title = 'Arraste para ajustar a largura (duplo clique: meio a meio)';
+            al.addEventListener('mousedown', nxSplitArrastar);
+            al.addEventListener('dblclick', () => { delete nxVtCfg().largura; nxSplitAplicarLargura(); saveState(false); });
+            return al;
+        }
+        // largura = fracao da area do split (pagina + tarefas), aplicada em pixels; sem valor = meio a meio
+        function nxSplitAplicarLargura() {
+            const mt = document.getElementById('main-tasks-view'), mn = document.getElementById('main-notepad-view');
+            const f = Number(nxVtCfg().largura);
+            if (!(isFinite(f) && f >= 0.1 && f <= 0.9)) { mt.style.flex = ''; mn.style.flex = ''; return; }
+            const area = mn.getBoundingClientRect().width + mt.getBoundingClientRect().width;
+            if (area <= 0) return;
+            const px = Math.max(320, Math.min(area - 320, Math.round(area * f)));
+            mt.style.flex = `0 0 ${px}px`;
+            mn.style.flex = '1 1 0';
+        }
+        window.addEventListener('resize', () => { try { if (nxSplitTarefasAtivo()) nxSplitAplicarLargura(); } catch (e) { } });
+        function nxSplitArrastar(ev) {
+            if (ev.button !== 0) return;
+            ev.preventDefault();
+            const al = ev.currentTarget, mt = document.getElementById('main-tasks-view'), mn = document.getElementById('main-notepad-view');
+            const esq = mn.getBoundingClientRect().left, dir = mt.getBoundingClientRect().right;
+            const total = dir - esq, MIN = 320;
+            al.classList.add('arrastando'); document.body.classList.add('nx-redim');
+            const mover = e => {
+                const larg = Math.max(MIN, Math.min(total - MIN, dir - e.clientX));
+                nxVtCfg().largura = larg / total;
+                nxSplitAplicarLargura();
+            };
+            const soltar = () => {
+                document.removeEventListener('mousemove', mover);
+                document.removeEventListener('mouseup', soltar);
+                al.classList.remove('arrastando'); document.body.classList.remove('nx-redim');
+                saveState(false);
+            };
+            document.addEventListener('mousemove', mover);
+            document.addEventListener('mouseup', soltar);
         }
         (function () {
             const _ra = renderAll; renderAll = function () { const r = _ra.apply(this, arguments); try { nxRenderTarefasVault(); } catch (e) { } return r; };
@@ -6052,11 +6136,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             // Sem isso o Kanban abria já com a tarefa que estava aberta na Lista,
             // e o destaque ficava preso nela.
             flushPendingDrawerEdits();
-            if (currentViewMode !== mode && selectedTaskId) {
-                selectedTaskId = null;
-                const dr = document.getElementById('taskDetailDrawer');
-                if (dr) dr.classList.add('hidden');
-            }
+            if (currentViewMode !== mode && selectedTaskId) hideTaskDetailDrawer();
             if (mode !== 'kanban') mode = 'list';
             currentViewMode = mode;
             document.getElementById('view-mode-list').className = mode === 'list' ? "px-2.5 py-1 rounded bg-[#161616] text-white border border-white/10 transition cursor-pointer" : "px-2.5 py-1 rounded text-gray-400 hover:text-white transition cursor-pointer";
@@ -6198,7 +6278,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
                                 ${isDone ? '<i class="fa-solid fa-check text-[9px]"></i>' : ''}
                             </button>
                             
-                            <span class="text-xs ${isDone ? 'line-through text-gray-500' : 'text-gray-200 font-medium'} truncate min-w-0" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</span>
+                            <button type="button" data-task-detail-trigger="${escapeHtml(t.id)}" class="nx-dt-trigger text-xs ${isDone ? 'line-through text-gray-500' : 'text-gray-200 font-medium'} truncate min-w-0" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
                         </div>
 
                         <div class="flex flex-wrap items-center justify-end gap-1.5 min-w-0" onclick="event.stopPropagation()">
@@ -6276,7 +6356,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
                             ${isDone ? '<i class="fa-solid fa-check text-[9px]"></i>' : ''}
                         </button>
 
-                        <span class="flex-1 min-w-0 text-xs leading-snug break-words ${isDone ? 'line-through text-gray-500' : 'text-gray-100 font-medium'}" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</span>
+                        <button type="button" data-task-detail-trigger="${escapeHtml(t.id)}" class="nx-dt-trigger flex-1 min-w-0 text-xs leading-snug break-words ${isDone ? 'line-through text-gray-500' : 'text-gray-100 font-medium'}" style="display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;" title="${escapeHtml(t.title)}">${escapeHtml(t.title)}</button>
 
                         <div class="flex items-center gap-1 flex-shrink-0" onclick="event.stopPropagation()">
                             <button onclick="toggleTaskStar('${t.id}')" class="text-xs ${t.isStarred ? 'text-amber-400' : 'text-gray-600 hover:text-amber-300'} transition cursor-pointer" title="Favoritar">
@@ -6661,6 +6741,8 @@ HTML_CONTENT = r"""<!DOCTYPE html>
 
         function aplicarImportacao(inc, modo) {
             try { flushNoteSaves(); } catch (e) { }
+            flushPendingDrawerEdits();
+            hideTaskDetailDrawer();
             if (modo === 'replace') {
                 DATA_KEYS.forEach(k => { if (inc.has.has(k)) state[k] = inc[k]; });
                 Object.keys(inc.extra).forEach(k => {
@@ -6684,9 +6766,8 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             }
 
             sanitizeState();
-            selectedTaskId = null; selectedNoteId = null;
+            selectedNoteId = null;
             try { clearAllSelections(); } catch (e) { }
-            const dr = document.getElementById('taskDetailDrawer'); if (dr) dr.classList.add('hidden');
             try { ensureLayout(); } catch (e) { }
             saveState(true, true);
             try { renderProfile(); } catch (e) { }
@@ -6877,6 +6958,41 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             }
         }
 
+        const taskDetailPopover = document.getElementById('taskDetailPopover');
+        taskDetailPopover.addEventListener('toggle', () => {
+            if (taskDetailPopover.firstElementChild && !taskDetailPopover.matches(':popover-open')) closeTaskDetailDrawer(false);
+        });
+
+        function taskDetailTrigger(taskId) {
+            const view = document.getElementById(currentViewMode === 'kanban' ? 'kanban-view-container' : 'list-view-container');
+            return view.querySelector(`[data-task-detail-trigger="${CSS.escape(String(taskId))}"]`);
+        }
+
+        function positionTaskDetailPopover() {
+            if (!taskDetailPopover.matches(':popover-open')) return;
+            const card = taskDetailTrigger(selectedTaskId)?.closest('.notion-card');
+            const margin = 12;
+            const minTop = document.getElementById('nx-titlebar').getBoundingClientRect().bottom + 8;
+            const rail = document.getElementById('nx-apprail').getBoundingClientRect();
+            const rightEdge = rail.width ? rail.left : innerWidth;
+            taskDetailPopover.style.maxHeight = Math.max(0, innerHeight - minTop - margin) + 'px';
+            taskDetailPopover.style.maxWidth = Math.max(0, rightEdge - 2 * margin) + 'px';
+            if (!card?.getClientRects().length) return;
+            const anchor = card.getBoundingClientRect();
+            const { width, height } = taskDetailPopover.getBoundingClientRect();
+            const left = Math.min(rightEdge - width - margin, Math.max(margin, anchor.left + (anchor.width - width) / 2));
+            const top = Math.min(innerHeight - height - margin, Math.max(minTop, anchor.top - height - 8));
+            taskDetailPopover.style.left = left + 'px';
+            taskDetailPopover.style.top = top + 'px';
+        }
+        const taskPopoverObserver = new ResizeObserver(positionTaskDetailPopover);
+        taskPopoverObserver.observe(taskDetailPopover);
+        taskPopoverObserver.observe(document.getElementById('main-tasks-view'));
+        window.addEventListener('resize', positionTaskDetailPopover);
+        document.addEventListener('scroll', e => {
+            if (!taskDetailPopover.contains(e.target)) positionTaskDetailPopover();
+        }, { capture: true, passive: true });
+
         function openTaskDetailDrawer(taskId) {
             // Grava o que estava sendo digitado na tarefa ANTERIOR antes de trocar.
             if (selectedTaskId && selectedTaskId !== taskId) flushPendingDrawerEdits();
@@ -6884,18 +7000,38 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             const t = state.tasks.find(x => x.id === taskId);
             if (!t) return;                 // id inválido: não mexe na seleção atual
             selectedTaskId = taskId;
-            populateDrawer(t);
             const drawer = document.getElementById('taskDetailDrawer');
+            const popup = nxSplitTarefasAtivo();
+            if (popup && drawer.parentElement !== taskDetailPopover) taskDetailPopover.appendChild(drawer);
             drawer.classList.remove('hidden');
+            populateDrawer(t);
             renderCurrentView();
+            if (popup) {
+                if (!taskDetailPopover.matches(':popover-open')) taskDetailPopover.showPopover();
+                positionTaskDetailPopover();
+            }
         }
 
-        function closeTaskDetailDrawer() {
-            flushPendingDrawerEdits();      // não perde a última digitação
+        function hideTaskDetailDrawer() {
             selectedTaskId = null;
             const drawer = document.getElementById('taskDetailDrawer');
+            if (drawer.parentElement === taskDetailPopover) {
+                if (taskDetailPopover.matches(':popover-open')) taskDetailPopover.hidePopover();
+                document.getElementById('main-tasks-view').appendChild(drawer);
+            }
             drawer.classList.add('hidden');
+        }
+
+        function closeTaskDetailDrawer(restoreFocus = true) {
+            const taskId = restoreFocus && taskDetailPopover.matches(':popover-open') ? selectedTaskId : null;
+            flushPendingDrawerEdits();
+            hideTaskDetailDrawer();
             renderCurrentView();
+            if (taskId && nxSplitTarefasAtivo()) {
+                const trigger = taskDetailTrigger(taskId);
+                const focusTarget = trigger && trigger.getClientRects().length ? trigger : document.getElementById('nx-split-filtro');
+                focusTarget.focus({ preventScroll: true });
+            }
         }
 
         function populateDrawer(t) {
@@ -7132,18 +7268,16 @@ HTML_CONTENT = r"""<!DOCTYPE html>
         }
 
         function pickAttachmentForTask() {
-            if (!selectedTaskId || !window.pywebview || !window.pywebview.api) return;
+            const t = state.tasks.find(x => x.id === selectedTaskId);
+            if (!t || !window.pywebview || !window.pywebview.api) return;
             window.pywebview.api.pick_file_native().then(res => {
-                if (res && res.status === 'success') {
-                    const t = state.tasks.find(x => x.id === selectedTaskId);
-                    if (t) {
-                        if (!Array.isArray(t.attachments)) t.attachments = [];
-                        t.attachments.push({ name: res.name, path: res.path, size: res.size });
-                        saveState(true, true);
-                        populateDrawer(t);
-                        showToast("Arquivo anexado!");
-                    }
-                }
+                if (!res || res.status !== 'success' || !state.tasks.includes(t)) return;
+                if (!Array.isArray(t.attachments)) t.attachments = [];
+                t.attachments.push({ name: res.name, path: res.path, size: res.size });
+                saveState(true, true);
+                if (selectedTaskId === t.id) populateDrawer(t);
+                renderCurrentView();
+                showToast("Arquivo anexado!");
             });
         }
 
@@ -8191,7 +8325,9 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             const container = document.getElementById('toastContainer');
             const toast = document.createElement('div');
             toast.className = 'px-3.5 py-2 bg-[#0a0a0a] border border-[#262626] shadow-2xl text-white rounded text-xs font-semibold flex items-center gap-2 transition-all duration-200';
-            toast.innerHTML = `<i class="fa-solid fa-circle-check text-[#4272c4]"></i> ${msg}`;
+            const icon = document.createElement('i');
+            icon.className = 'fa-solid fa-circle-check text-[#4272c4]';
+            toast.append(icon, String(msg));
             container.appendChild(toast);
             setTimeout(() => toast.remove(), 2600);
         }
@@ -8499,6 +8635,9 @@ HTML_CONTENT = r"""<!DOCTYPE html>
             const alvo = e.target;
 
             if (e.key === 'Escape') {
+                if (taskDetailPopover.matches(':popover-open')) {
+                    e.preventDefault(); closeTaskDetailDrawer(); return;
+                }
                 const notifPanel = document.getElementById('notificationPanel');
                 if (notifPanel && (notifPanel.style.display === 'flex' || !notifPanel.classList.contains('hidden'))) {
                     e.preventDefault();
@@ -8726,7 +8865,7 @@ HTML_CONTENT = r"""<!DOCTYPE html>
            o que esta desenhado na tela. */
         function limparEstadoEmMemoria() {
             state = { categories: [], projects: [], tasks: [], notepad: [], userProfile: {} };
-            selectedTaskId = null;
+            hideTaskDetailDrawer();
             selectedNoteId = null;
             avatarDataUri = null;
             try {
@@ -8736,8 +8875,6 @@ HTML_CONTENT = r"""<!DOCTYPE html>
                 selectedNoteIds.clear();
             } catch (e) {}
             try {
-                const dr = document.getElementById('taskDetailDrawer');
-                if (dr) dr.classList.add('hidden');
                 renderProfile();
                 renderAll();
             } catch (e) {}

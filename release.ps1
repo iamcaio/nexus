@@ -2,8 +2,9 @@
 #  NEXUS - publicar uma versao, de ponta a ponta
 # ===========================================================================
 #  Uso:
-#     .\release.ps1 -Version 6.1.2 -Notes "- Corrigido X`n- Adicionado Y"
-#     .\release.ps1 -Version 6.1.2 -DryRun     (mostra o que faria, sem fazer)
+#     .\release.ps1 -Version X.Y.Z -Notes "- Corrigido X`n- Adicionado Y"
+#     .\release.ps1 -Version X.Y.Z -DryRun     (mostra o que faria, sem fazer)
+#     .\release.ps1 -Version X.Y.Z -Obrigatoria (o app pede a atualizacao como obrigatoria)
 #
 #  Faz, nesta ordem, e para em qualquer erro:
 #     1. Sincroniza a versao nos tres arquivos e compila (build.ps1)
@@ -12,7 +13,12 @@
 #     4. Cria a tag vX.Y.Z
 #     5. Faz push do commit e da tag
 #     6. Cria o Release no GitHub e sobe o instalador (se o gh existir)
-#     7. Gera o manifesto com a URL real, pronto para colar no Firebase
+#     7. Confere no GitHub que o Release publicado e o "latest" e que o
+#        SHA-256 do instalador la bate com o arquivo local
+#
+#  O app le as atualizacoes direto do GitHub Releases (desde a 0.1.7).
+#  Nao ha mais JSON para colar no Firebase: o /stable fica parado na 6.3.23,
+#  a versao ponte para quem ainda usa versoes antigas.
 # ===========================================================================
 #
 #  POR QUE ESTE SCRIPT EXISTE
@@ -37,7 +43,8 @@ param(
     [string]$Notes = "",
     [string]$Repo = "iamcaio/nexus",
     [switch]$DryRun,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Obrigatoria
 )
 
 $ErrorActionPreference = "Stop"
@@ -177,6 +184,7 @@ if (-not (Test-Path $setup)) {
     $gh = Get-Command gh -ErrorAction SilentlyContinue
     if ($gh) {
         $notasRelease = if ($Notes) { $Notes } else { "Versao $versaoReal" }
+        if ($Obrigatoria) { $notasRelease += " [obrigatoria]" }
         Executar "gh release create v$versaoReal `"$setup`" --title `"NEXUS $versaoReal`" --notes `"$notasRelease`""
         Detalhe "instalador publicado no Releases"
     } else {
@@ -190,41 +198,36 @@ if (-not (Test-Path $setup)) {
 }
 
 # ---------------------------------------------------------------------------
-#  7. MANIFESTO
+#  7. CONFERIR O QUE O APP VAI LER
 # ---------------------------------------------------------------------------
-Etapa 7 "Manifesto para o Firebase"
-
-$manifesto = "dist_installer\manifest-$versaoReal.json"
-if (Test-Path $manifesto) {
-    $conteudo = Get-Content -Raw $manifesto
-    if ($conteudo -match 'SEU-USUARIO') {
-        Aviso "o manifesto tem placeholder na URL - corrigindo para $Repo"
-        $conteudo = $conteudo -replace 'SEU-USUARIO/nexus', $Repo
-        if (-not $DryRun) {
-            [System.IO.File]::WriteAllText(
-                (Join-Path $PSScriptRoot $manifesto), $conteudo,
-                (New-Object System.Text.UTF8Encoding($false)))
-        }
-    }
-    Write-Host ""
-    Write-Host "=======================================================" -ForegroundColor Yellow
-Write-Host " COLE EM /apps/nexus/_release/stable  (console do Firebase)" -ForegroundColor Yellow
-    Write-Host "=======================================================" -ForegroundColor Yellow
-    Write-Host $conteudo
-    Write-Host "=======================================================" -ForegroundColor Yellow
+Etapa 7 "Conferindo o Release no GitHub"
+if ($DryRun) {
+    Detalhe "[dry-run] conferiria tag e SHA-256 do Release latest"
+} elseif (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+    Aviso "gh nao instalado: confira manualmente em https://github.com/$Repo/releases/latest"
 } else {
-    Aviso "manifesto nao encontrado em $manifesto"
+    $ok = $false
+    for ($i = 0; $i -lt 6 -and -not $ok; $i++) {
+        if ($i -gt 0) { Start-Sleep -Seconds 5 }
+        $tag = (gh api "repos/$Repo/releases/latest" --jq '.tag_name')
+        $dig = ''
+        foreach ($linha in @(gh api "repos/$Repo/releases/latest" --jq '.assets[] | [.name, .digest] | @tsv')) {
+            $par = $linha -split "`t"
+            if ($par[0] -eq "NEXUS-Setup-$versaoReal.exe") { $dig = $par[1] }
+        }
+        $local = "sha256:" + (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+        $ok = ($tag -eq "v$versaoReal") -and ($dig -eq $local)
+    }
+    if (-not $ok) {
+        Write-Host ""
+        Write-Host "  O Release v$versaoReal nao aparece como latest com o SHA-256 certo." -ForegroundColor Red
+        Write-Host "  latest: $tag   digest: $dig" -ForegroundColor Red
+        Write-Host "  local:  $local" -ForegroundColor Red
+        throw "Confira o Release em https://github.com/$Repo/releases antes de avisar os usuarios."
+    }
+    Detalhe "latest = v$versaoReal, SHA-256 confere com o instalador local"
 }
 
 Write-Host ""
-Write-Host "Codigo, tag e instalador publicados como $versaoReal." -ForegroundColor Green
-Write-Host ""
-Write-Host "FALTA UM PASSO, E ELE E MANUAL DE PROPOSITO:" -ForegroundColor White
-Write-Host "  Colar o manifesto acima no console do Firebase." -ForegroundColor White
-Write-Host ""
-Write-Host "As Regras nao dao .write ao no _release, entao nenhum token pode" -ForegroundColor DarkGray
-Write-Host "gravar ali - nem este script. Esse no decide qual arquivo sera" -ForegroundColor DarkGray
-Write-Host "baixado e EXECUTADO na maquina dos seus usuarios; se um token" -ForegroundColor DarkGray
-Write-Host "pudesse alterar, roubar o token bastaria para comprometer todos." -ForegroundColor DarkGray
-Write-Host ""
-Write-Host "Antes de colar, confirme que a URL do manifesto baixa o arquivo." -ForegroundColor White
+Write-Host "Publicado: v$versaoReal. Os apps a partir da 0.1.7 encontram a versao sozinhos no GitHub." -ForegroundColor Green
+Write-Host "Nada para colar no Firebase." -ForegroundColor Green
